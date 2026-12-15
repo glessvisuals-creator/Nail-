@@ -42,8 +42,8 @@ export function OpeningExperience({ onEnter }: OpeningExperienceProps) {
       <div className="absolute inset-0 overflow-hidden">
         <div className="h-full w-full animate-slow-zoom">
           <EditorialImage
-            src="/assets/aistudio/IMG_7791_7ef66342.JPG"
-            alt="NAILÉ — Maison de Beauté Paris, The Art of Nails campaign visual"
+            src="/assets/aistudio/IMG_7791_clean_v2.JPG"
+            alt="NAILÉ — The Art of Nails campaign visual"
             aspectClassName="h-full w-full bg-[#2A201B]"
             className="object-contain md:object-cover object-center"
             fallbackTitle="NAILÉ — The Art of Nails"
@@ -52,14 +52,14 @@ export function OpeningExperience({ onEnter }: OpeningExperienceProps) {
         </div>
       </div>
 
-      {/* Interactive Enter / Skip Overlay aligned with visual affordances */}
+      {/* Interactive Enter Overlay aligned with visual affordance */}
       <button
         type="button"
         onClick={handleEnter}
         aria-label="Enter NAILÉ Experience"
         className="relative z-10 h-full w-full cursor-pointer bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-6px] focus-visible:outline-[#F5F0E9]"
       >
-        <span className="sr-only">Enter Experience — Skip Intro</span>
+        <span className="sr-only">Enter Experience</span>
       </button>
     </div>
   );
