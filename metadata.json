@@ -1,0 +1,6 @@
+{
+  "name": "NAILÉ — The Art of Nails",
+  "description": "Contemporary luxury nail artistry where beauty meets fashion, sculptural form, and personal expression.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

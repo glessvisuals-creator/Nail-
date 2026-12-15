@@ -1,0 +1,149 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ivory: #F5F0E9;
+  --color-beige: #D8C8B8;
+  --color-rose: #C6A3A0;
+  --color-chocolate: #332522;
+  --color-champagne: #B7A184;
+  --font-serif: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #F5F0E9;
+    color: #332522;
+    font-family: var(--font-sans);
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+}
+
+@keyframes slowCameraZoom {
+  0% {
+    transform: scale(1.0) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.08) translate3d(-0.6%, -0.4%, 0);
+  }
+}
+
+@keyframes cinematicHandDrift {
+  0% {
+    transform: scale(1.03) translate3d(0%, 0%, 0);
+  }
+  50% {
+    transform: scale(1.09) translate3d(-1.4%, -0.8%, 0);
+  }
+  100% {
+    transform: scale(1.03) translate3d(0%, 0%, 0);
+  }
+}
+
+@keyframes cinematicLightSweep {
+  0% {
+    opacity: 0.28;
+    transform: translate3d(-8%, 4%, 0) scale(1);
+  }
+  50% {
+    opacity: 0.48;
+    transform: translate3d(6%, -4%, 0) scale(1.08);
+  }
+  100% {
+    opacity: 0.28;
+    transform: translate3d(-8%, 4%, 0) scale(1);
+  }
+}
+
+.animate-slow-zoom {
+  animation: slowCameraZoom 18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-cinematic-drift {
+  animation: cinematicHandDrift 24s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-cinematic-light {
+  animation: cinematicLightSweep 16s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Subtle Architectural Materials: Linen, Travertine Stone & Light Oak */
+.surface-linen {
+  background-color: #F6F1EA;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(51, 37, 34, 0.018) 0px,
+      rgba(51, 37, 34, 0.018) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(183, 161, 132, 0.022) 0px,
+      rgba(183, 161, 132, 0.022) 1px,
+      transparent 1px,
+      transparent 5px
+    );
+}
+
+.surface-travertine {
+  background-color: #EEE6DA;
+  background-image:
+    radial-gradient(ellipse at 18% 24%, rgba(255, 250, 244, 0.45) 0%, transparent 52%),
+    radial-gradient(ellipse at 82% 72%, rgba(183, 161, 132, 0.14) 0%, transparent 55%),
+    repeating-linear-gradient(
+      176deg,
+      rgba(130, 108, 86, 0.028) 0px,
+      rgba(130, 108, 86, 0.028) 2px,
+      transparent 2px,
+      transparent 16px
+    );
+}
+
+.surface-oak {
+  background-color: #DFCEB8;
+  background-image:
+    linear-gradient(
+      90deg,
+      rgba(138, 107, 75, 0.06) 0%,
+      rgba(255, 248, 238, 0.18) 38%,
+      rgba(138, 107, 75, 0.04) 72%,
+      rgba(110, 82, 54, 0.07) 100%
+    ),
+    repeating-linear-gradient(
+      2deg,
+      rgba(92, 66, 42, 0.035) 0px,
+      rgba(92, 66, 42, 0.035) 1px,
+      transparent 1px,
+      transparent 7px
+    );
+}
+
+.border-oak {
+  border-color: rgba(168, 140, 107, 0.34);
+}
+
+.magazine-strip-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(168, 140, 107, 0.5) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slow-zoom,
+  .animate-cinematic-drift,
+  .animate-cinematic-light {
+    animation: none;
+    transform: scale(1.01);
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
