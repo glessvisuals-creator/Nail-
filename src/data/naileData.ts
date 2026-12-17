@@ -32,8 +32,8 @@ export const FINGER_META: { id: FingerId; label: string; shortLabel: string }[] 
 ];
 
 export const DEFAULT_CONFIG: NailDesignConfig = {
-  shape: 'almond',
-  length: 'medium',
+  shape: 'oval',
+  length: 'short',
   colorId: 'nude',
   customColor: '#C9B3A5',
   finish: 'glossy',
@@ -175,10 +175,10 @@ export const SKIN_TONE_OPTIONS: SkinTonePreset[] = [
     id: 'light',
     label: 'Light',
     undertone: 'Soft warm-neutral',
-    skinHex: '#D1A68C',
-    sheenHex: '#F3CEBA',
-    swatchHex: '#D5AC93',
-    nudeNailHex: '#E4B8AB',
+    skinHex: '#DBB59D',
+    sheenHex: '#F7D7C5',
+    swatchHex: '#DFB9A2',
+    nudeNailHex: '#E5BEB2',
   },
   {
     id: 'medium',

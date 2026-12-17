@@ -7,6 +7,12 @@ export interface NailTextureBundle {
   metalnessMap: THREE.CanvasTexture;
 }
 
+export interface SkinTextureBundle {
+  colorMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
+
 function isHexDark(hex: string): boolean {
   const clean = hex.replace('#', '');
   if (clean.length !== 6) return false;
@@ -26,6 +32,375 @@ function shiftHexColor(hex: string, delta: number): string {
   const g = clamp(((num >> 8) & 0xff) + delta);
   const b = clamp((num & 0xff) + delta);
   return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`;
+}
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Deterministic 2D periodic hash tiling seamlessly along BOTH u and v.
+ */
+function hash2DTile(ix: number, iy: number, periodU: number, periodV: number, seed: number): number {
+  const wx = ((ix % periodU) + periodU) % periodU;
+  const wy = ((iy % periodV) + periodV) % periodV;
+  let n = Math.imul(wx, 374761393) ^ Math.imul(wy, 668265263) ^ Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function valueNoiseTile(
+  u: number,
+  v: number,
+  freqU: number,
+  freqV: number,
+  seed: number
+): number {
+  const gx = u * freqU;
+  const gy = v * freqV;
+  const x0 = Math.floor(gx);
+  const y0 = Math.floor(gy);
+  const fx = gx - x0;
+  const fy = gy - y0;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+
+  const n00 = hash2DTile(x0, y0, freqU, freqV, seed);
+  const n10 = hash2DTile(x0 + 1, y0, freqU, freqV, seed);
+  const n01 = hash2DTile(x0, y0 + 1, freqU, freqV, seed);
+  const n11 = hash2DTile(x0 + 1, y0 + 1, freqU, freqV, seed);
+
+  const nx0 = n00 + (n10 - n00) * sx;
+  const nx1 = n01 + (n11 - n01) * sx;
+  return nx0 + (nx1 - nx0) * sy;
+}
+
+function jitteredFrecklesTile(
+  u: number,
+  v: number,
+  grid: number,
+  seed: number
+): number {
+  const gx = u * grid;
+  const gy = v * grid;
+  const cx = Math.floor(gx);
+  const cy = Math.floor(gy);
+  let acc = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const ix = cx + dx;
+      const iy = cy + dy;
+      const presence = hash2DTile(ix, iy, grid, grid, seed);
+      if (presence < 0.68) continue;
+      const jx = ix + 0.18 + 0.64 * hash2DTile(ix, iy, grid, grid, seed + 17);
+      const jy = iy + 0.18 + 0.64 * hash2DTile(ix, iy, grid, grid, seed + 53);
+      const radius = 0.14 + 0.14 * hash2DTile(ix, iy, grid, grid, seed + 97);
+      const distSq = (gx - jx) * (gx - jx) + (gy - jy) * (gy - jy);
+      const w = Math.exp(-distSq / (radius * radius));
+      const intensity = (presence - 0.68) / 0.32;
+      acc = Math.max(acc, w * (0.45 + 0.55 * intensity));
+    }
+  }
+  return acc;
+}
+
+function voronoiSkinCellsTile(
+  u: number,
+  v: number,
+  grid: number,
+  seed: number
+): number {
+  const gx = u * grid;
+  const gy = v * grid;
+  const cx = Math.floor(gx);
+  const cy = Math.floor(gy);
+  let d1 = 9.0;
+  let d2 = 9.0;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const ix = cx + dx;
+      const iy = cy + dy;
+      const px = ix + 0.14 + 0.72 * hash2DTile(ix, iy, grid, grid, seed);
+      const py = iy + 0.14 + 0.72 * hash2DTile(ix, iy, grid, grid, seed + 31);
+      const d = Math.hypot(gx - px, gy - py);
+      if (d < d1) {
+        d2 = d1;
+        d1 = d;
+      } else if (d < d2) {
+        d2 = d;
+      }
+    }
+  }
+  return d2 - d1;
+}
+
+/**
+ * Generates seamless 768x768 tileable tri-planar dermal textures:
+ * - Organic skin tone mottling & crisp scattered biological freckles
+ * - Irregular polygonal human skin micro-cells, fine epidermal creases & pores (Sobel normal map)
+ * - Calibrated dry matte-satin human skin roughness map
+ */
+export function createTriplanarDermalTextures(maxAnisotropy: number): SkinTextureBundle {
+  const size = 768;
+  const total = size * size;
+  const heightField = new Float32Array(total);
+  const albedoR = new Float32Array(total);
+  const albedoG = new Float32Array(total);
+  const albedoB = new Float32Array(total);
+  const roughField = new Float32Array(total);
+
+  for (let py = 0; py < size; py++) {
+    const v = 1 - py / size;
+    for (let px = 0; px < size; px++) {
+      const u = px / size;
+      const idx = py * size + px;
+
+      const macro = valueNoiseTile(u, v, 7, 7, 13);
+      const mid = valueNoiseTile(u, v, 22, 22, 37);
+      const fine = valueNoiseTile(u, v, 58, 58, 71);
+      const pores = valueNoiseTile(u, v, 118, 118, 109);
+      const capillary = valueNoiseTile(u, v, 15, 15, 229);
+
+      // Distinct scattered biological micro-freckles (two natural scales)
+      const fLarge = jitteredFrecklesTile(u, v, 18, 151);
+      const fSmall = jitteredFrecklesTile(u, v, 34, 293);
+      const freckleSpot = clamp01(fLarge * 0.72 + fSmall * 0.62);
+
+      // Organic domain warp so epidermal cells mimic real natural skin grain
+      const warpU = u + (mid - 0.5) * 0.022 + (fine - 0.5) * 0.008;
+      const warpV = v + (macro - 0.5) * 0.022 + (fine - 0.5) * 0.008;
+
+      const cellPrimary = voronoiSkinCellsTile(warpU, warpV, 26, 401);
+      const cellFine = voronoiSkinCellsTile(warpU + 0.37, warpV + 0.19, 52, 509);
+      const furrowPrimary = 1 - smoothstep(0.01, 0.15, cellPrimary);
+      const furrowFine = 1 - smoothstep(0.01, 0.14, cellFine);
+      const dermalCrease = furrowPrimary * 0.65 + furrowFine * 0.35;
+
+      // Natural pore dimples concentrated near skin line intersections
+      const poreDimple = smoothstep(0.62, 0.90, pores) * (0.45 + 0.55 * furrowPrimary);
+
+      const h = 0.5 + (0.28 - dermalCrease * 0.42) - poreDimple * 0.22 + (mid - 0.5) * 0.08;
+
+      // Organic biological color variation (warm/cool skin mottling + subtle furrow AO + crisp freckles)
+      const mottling = (macro - 0.5) * 0.088 + (mid - 0.5) * 0.048;
+      const blushVar = (capillary - 0.5) * 0.056;
+      const lineAO = dermalCrease * 0.024 + poreDimple * 0.048;
+
+      albedoR[idx] = 0.998 + mottling + blushVar * 0.85 - lineAO - freckleSpot * 0.15;
+      albedoG[idx] = 0.985 + mottling * 0.90 - blushVar * 0.48 - lineAO * 1.12 - freckleSpot * 0.25;
+      albedoB[idx] = 0.975 + mottling * 0.84 - blushVar * 0.58 - lineAO * 1.18 - freckleSpot * 0.33;
+
+      // Dry matte human skin roughness (0.72..0.93, completely non-plastic)
+      const rough = 0.80 + dermalCrease * 0.09 + poreDimple * 0.06 + (macro - 0.5) * 0.05;
+
+      heightField[idx] = h;
+      roughField[idx] = clamp01(rough);
+    }
+  }
+
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = size;
+  colorCanvas.height = size;
+  const cCtx = colorCanvas.getContext('2d')!;
+  const cImg = cCtx.createImageData(size, size);
+
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = size;
+  normalCanvas.height = size;
+  const nCtx = normalCanvas.getContext('2d')!;
+  const nImg = nCtx.createImageData(size, size);
+
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = size;
+  roughCanvas.height = size;
+  const rCtx = roughCanvas.getContext('2d')!;
+  const rImg = rCtx.createImageData(size, size);
+
+  const normalStrength = 2.05;
+
+  for (let py = 0; py < size; py++) {
+    const pyUp = (py - 1 + size) % size;
+    const pyDown = (py + 1) % size;
+    const rowOff = py * size;
+    const rowUp = pyUp * size;
+    const rowDown = pyDown * size;
+
+    for (let px = 0; px < size; px++) {
+      const pxL = (px - 1 + size) % size;
+      const pxR = (px + 1) % size;
+      const idx = rowOff + px;
+      const p4 = idx * 4;
+
+      cImg.data[p4] = Math.round(clamp01(albedoR[idx]) * 255);
+      cImg.data[p4 + 1] = Math.round(clamp01(albedoG[idx]) * 255);
+      cImg.data[p4 + 2] = Math.round(clamp01(albedoB[idx]) * 255);
+      cImg.data[p4 + 3] = 255;
+
+      const rv = Math.round(roughField[idx] * 255);
+      rImg.data[p4] = rv;
+      rImg.data[p4 + 1] = rv;
+      rImg.data[p4 + 2] = rv;
+      rImg.data[p4 + 3] = 255;
+
+      const tl = heightField[rowUp + pxL];
+      const tc = heightField[rowUp + px];
+      const tr = heightField[rowUp + pxR];
+      const ml = heightField[rowOff + pxL];
+      const mr = heightField[rowOff + pxR];
+      const bl = heightField[rowDown + pxL];
+      const bc = heightField[rowDown + px];
+      const br = heightField[rowDown + pxR];
+
+      const dhdu = tr + 2 * mr + br - (tl + 2 * ml + bl);
+      const dhdv = tl + 2 * tc + tr - (bl + 2 * bc + br);
+
+      let nx = -dhdu * normalStrength;
+      let ny = -dhdv * normalStrength;
+      let nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      nImg.data[p4] = Math.round((nx * 0.5 + 0.5) * 255);
+      nImg.data[p4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nImg.data[p4 + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nImg.data[p4 + 3] = 255;
+    }
+  }
+
+  cCtx.putImageData(cImg, 0, 0);
+  nCtx.putImageData(nImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+
+  const colorMap = new THREE.CanvasTexture(colorCanvas);
+  colorMap.colorSpace = THREE.SRGBColorSpace;
+  colorMap.wrapS = THREE.RepeatWrapping;
+  colorMap.wrapT = THREE.RepeatWrapping;
+  colorMap.generateMipmaps = true;
+  colorMap.minFilter = THREE.LinearMipmapLinearFilter;
+  colorMap.magFilter = THREE.LinearFilter;
+  colorMap.anisotropy = maxAnisotropy;
+  colorMap.needsUpdate = true;
+
+  const normalMap = new THREE.CanvasTexture(normalCanvas);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.generateMipmaps = true;
+  normalMap.minFilter = THREE.LinearMipmapLinearFilter;
+  normalMap.magFilter = THREE.LinearFilter;
+  normalMap.anisotropy = maxAnisotropy;
+  normalMap.needsUpdate = true;
+
+  const roughnessMap = new THREE.CanvasTexture(roughCanvas);
+  roughnessMap.colorSpace = THREE.NoColorSpace;
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.generateMipmaps = true;
+  roughnessMap.minFilter = THREE.LinearMipmapLinearFilter;
+  roughnessMap.magFilter = THREE.LinearFilter;
+  roughnessMap.anisotropy = maxAnisotropy;
+  roughnessMap.needsUpdate = true;
+
+  return { colorMap, normalMap, roughnessMap };
+}
+
+/**
+ * Generates realistic unpainted natural human nail textures for Before / After mode:
+ * - Translucent pale lunula crescent at cuticle
+ * - Natural soft rosy nail bed + creamy free-edge smile line
+ * - Subtle longitudinal keratin ridges in normal map
+ */
+export function createBareNailBundle(maxAnisotropy: number): {
+  colorMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+} {
+  const size = 512;
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const ctx = cCanvas.getContext('2d')!;
+
+  const grad = ctx.createLinearGradient(0, size, 0, 0);
+  grad.addColorStop(0, '#F5E4DC');
+  grad.addColorStop(0.18, '#FCEBE4');
+  grad.addColorStop(0.56, '#FFF4EE');
+  grad.addColorStop(0.64, '#FAF3EC');
+  grad.addColorStop(1.0, '#FFFDF9');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const lunula = ctx.createRadialGradient(
+    size * 0.5,
+    size * 0.99,
+    size * 0.04,
+    size * 0.5,
+    size * 0.99,
+    size * 0.25
+  );
+  lunula.addColorStop(0, 'rgba(255, 253, 250, 0.58)');
+  lunula.addColorStop(0.65, 'rgba(255, 250, 246, 0.24)');
+  lunula.addColorStop(1, 'rgba(255, 250, 246, 0)');
+  ctx.fillStyle = lunula;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle natural creamy free edge aligned to outer free-edge proportion
+  ctx.save();
+  ctx.fillStyle = 'rgba(255, 253, 250, 0.58)';
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(size, 0);
+  ctx.lineTo(size, size * 0.16);
+  ctx.quadraticCurveTo(size * 0.5, size * 0.25, 0, size * 0.16);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Subtle longitudinal keratin striation normal map
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  const nCtx = nCanvas.getContext('2d')!;
+  const nImg = nCtx.createImageData(size, size);
+  for (let py = 0; py < size; py++) {
+    const v = 1 - py / (size - 1);
+    for (let px = 0; px < size; px++) {
+      const u = px / (size - 1);
+      const ridge =
+        Math.cos(u * Math.PI * 52 + Math.sin(u * 17) * 0.8) * 0.055 +
+        Math.cos(u * Math.PI * 98) * 0.025;
+      const damp = 1 - smoothstep(0.75, 1.0, v) * 0.35;
+      const nx = clamp01(0.5 + ridge * damp);
+      const p4 = (py * size + px) * 4;
+      nImg.data[p4] = Math.round(nx * 255);
+      nImg.data[p4 + 1] = 128;
+      nImg.data[p4 + 2] = 254;
+      nImg.data[p4 + 3] = 255;
+    }
+  }
+  nCtx.putImageData(nImg, 0, 0);
+
+  const colorMap = new THREE.CanvasTexture(cCanvas);
+  colorMap.colorSpace = THREE.SRGBColorSpace;
+  colorMap.generateMipmaps = true;
+  colorMap.minFilter = THREE.LinearMipmapLinearFilter;
+  colorMap.anisotropy = maxAnisotropy;
+  colorMap.needsUpdate = true;
+
+  const normalMap = new THREE.CanvasTexture(nCanvas);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.generateMipmaps = true;
+  normalMap.minFilter = THREE.LinearMipmapLinearFilter;
+  normalMap.anisotropy = maxAnisotropy;
+  normalMap.needsUpdate = true;
+
+  return { colorMap, normalMap };
 }
 
 /**
@@ -59,27 +434,29 @@ export function createNailTextureBundle(
   const mCtx = metalCanvas.getContext('2d')!;
 
   const darkBase = isHexDark(baseHex);
-  const cuticleDepthTone = shiftHexColor(baseHex, darkBase ? -6 : -10);
+  const cuticleDepthTone = shiftHexColor(baseHex, darkBase ? -10 : -12);
 
-  // 1. Faithful True Pigment Fill (zero milky brightening wash)
+  // 1. Faithful True Pigment Fill with natural warm nail bed depth near cuticle fold
   const baseGrad = cCtx.createLinearGradient(0, size, 0, 0);
   baseGrad.addColorStop(0, cuticleDepthTone);
-  baseGrad.addColorStop(0.2, baseHex);
-  baseGrad.addColorStop(1, baseHex);
+  baseGrad.addColorStop(0.20, baseHex);
+  baseGrad.addColorStop(0.75, baseHex);
+  baseGrad.addColorStop(1, colorId === 'nude' ? shiftHexColor(baseHex, 6) : baseHex);
   cCtx.fillStyle = baseGrad;
   cCtx.fillRect(0, 0, size, size);
 
-  // Delicate sheer lunula hint ONLY on sheer natural shades (nude / milky-white)
+  // Delicate sheer lunula hint on sheer natural shades (nude / milky-white)
   if (colorId === 'nude' || colorId === 'milky-white') {
     const lunula = cCtx.createRadialGradient(
       size * 0.5,
-      size * 0.97,
-      14 * sc,
+      size * 0.99,
+      10 * sc,
       size * 0.5,
-      size * 0.97,
-      size * 0.24
+      size * 0.99,
+      size * 0.23
     );
-    lunula.addColorStop(0, 'rgba(255, 248, 244, 0.16)');
+    lunula.addColorStop(0, 'rgba(255, 250, 246, 0.36)');
+    lunula.addColorStop(0.65, 'rgba(255, 248, 244, 0.14)');
     lunula.addColorStop(1, 'rgba(255, 248, 244, 0)');
     cCtx.fillStyle = lunula;
     cCtx.fillRect(0, 0, size, size);
@@ -99,7 +476,7 @@ export function createNailTextureBundle(
               ? 52
               : finish === 'cat-eye'
                 ? 44
-                : 24;
+                : 22;
   const baseMetalVal =
     finish === 'chrome' || finish === 'holographic-chrome'
       ? 245
@@ -171,22 +548,26 @@ export function createNailTextureBundle(
     rCtx.restore();
   }
 
-  // 3. Detail: Minimal French Tips (razor-crisp macro edge)
+  // 3. Detail: Classic French Tips (refined thin arched smile line proportionate to nail bed)
   if (details.includes('minimal-french')) {
-    const tipColor =
-      colorId === 'nude' || colorId === 'milky-white' || colorId === 'soft-pink'
-        ? '#2F211E'
-        : '#FAF6F0';
+    const tipColor = colorId === 'milky-white' ? '#FFFFFF' : '#FCF9F5';
 
     cCtx.save();
     cCtx.fillStyle = tipColor;
     cCtx.beginPath();
     cCtx.moveTo(0, 0);
     cCtx.lineTo(size, 0);
-    cCtx.lineTo(size, size * 0.145);
-    cCtx.quadraticCurveTo(size * 0.5, size * 0.225, 0, size * 0.145);
+    cCtx.lineTo(size, size * 0.065);
+    cCtx.quadraticCurveTo(size * 0.5, size * 0.245, 0, size * 0.065);
     cCtx.closePath();
     cCtx.fill();
+
+    // Ultra-clean micro feather following the curved smile line
+    const smileGrad = cCtx.createLinearGradient(0, size * 0.125, 0, size * 0.175);
+    smileGrad.addColorStop(0, 'rgba(252, 249, 245, 0.24)');
+    smileGrad.addColorStop(1, 'rgba(252, 249, 245, 0)');
+    cCtx.fillStyle = smileGrad;
+    cCtx.fillRect(0, size * 0.125, size, size * 0.05);
     cCtx.restore();
 
     if (finish === 'matte') {
@@ -195,8 +576,8 @@ export function createNailTextureBundle(
       rCtx.beginPath();
       rCtx.moveTo(0, 0);
       rCtx.lineTo(size, 0);
-      rCtx.lineTo(size, size * 0.145);
-      rCtx.quadraticCurveTo(size * 0.5, size * 0.225, 0, size * 0.145);
+      rCtx.lineTo(size, size * 0.065);
+      rCtx.quadraticCurveTo(size * 0.5, size * 0.245, 0, size * 0.065);
       rCtx.closePath();
       rCtx.fill();
       rCtx.restore();

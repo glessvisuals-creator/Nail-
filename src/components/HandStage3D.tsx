@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
 import { Columns2, MoveHorizontal, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   AmbianceMode,
@@ -21,19 +22,18 @@ import {
 import {
   FingerNailAnchor,
   LENGTH_FREE_EDGE,
-  LoftSlice,
   ShapeWeights,
-  createCapsuleFingerGeometry,
-  createLoftedLimbGeometry,
   createParametricNailGeometry,
   evaluateNailSurfaceOnFinger,
   updateParametricNailGeometry,
 } from './three/nailGeometry';
 import {
   NailTextureBundle,
+  createBareNailBundle,
   createNailTextureBundle,
-  createTravertineTexture,
+  createTriplanarDermalTextures,
 } from './three/nailTextures';
+import { buildAnatomicalSDFHand } from './three/sdfHandMesh';
 import { playCrystalClick } from '../utils/crystalSound';
 
 interface HandStage3DProps {
@@ -62,7 +62,6 @@ interface NailShaderUniforms {
 interface FingerRig {
   id: FingerId;
   group: THREE.Group;
-  fingerMesh: THREE.Mesh;
   nailMesh: THREE.Mesh;
   bareNailMesh: THREE.Mesh;
   nailMaterial: THREE.MeshPhysicalMaterial;
@@ -99,19 +98,223 @@ function getEffectModeValue(finish: NailFinish): number {
   return 0.0;
 }
 
-function createSculptedPalmGeometry(): THREE.BufferGeometry {
-  const slices: LoftSlice[] = [
-    { x: 0.02, y: -1.52, z: -0.02, rx: 0.36, rz: 0.25 },
-    { x: 0.02, y: -1.26, z: -0.01, rx: 0.38, rz: 0.27 },
-    { x: 0.01, y: -0.98, z: 0.0, rx: 0.44, rz: 0.28 },
-    { x: -0.01, y: -0.70, z: 0.02, rx: 0.56, rz: 0.30 },
-    { x: -0.02, y: -0.44, z: 0.03, rx: 0.67, rz: 0.31 },
-    { x: -0.01, y: -0.18, z: 0.03, rx: 0.72, rz: 0.30, knuckleWave: 0.012 },
-    { x: 0.0, y: 0.04, z: 0.02, rx: 0.71, rz: 0.27, knuckleWave: 0.028 },
-    { x: 0.0, y: 0.16, z: 0.0, rx: 0.65, rz: 0.22, knuckleWave: 0.022 },
-    { x: 0.0, y: 0.28, z: -0.02, rx: 0.42, rz: 0.11 },
-  ];
-  return createLoftedLimbGeometry(slices, 44);
+function applyPhotorealSkinShader(
+  mat: THREE.MeshPhysicalMaterial,
+  uniforms: {
+    uDermalAlbedo: { value: THREE.Texture };
+    uDermalNormal: { value: THREE.Texture };
+    uDermalRough: { value: THREE.Texture };
+    uSkinSubsurface: { value: THREE.Color };
+  }
+) {
+  mat.customProgramCacheKey = () => 'naile-sdf-photoreal-skin-v2';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uDermalAlbedo = uniforms.uDermalAlbedo;
+    shader.uniforms.uDermalNormal = uniforms.uDermalNormal;
+    shader.uniforms.uDermalRough = uniforms.uDermalRough;
+    shader.uniforms.uSkinSubsurface = uniforms.uSkinSubsurface;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        attribute vec4 aSkinData;
+        attribute vec4 aVeinProx;
+        varying vec4 vSkinData;
+        varying vec4 vVeinProx;
+        varying vec3 vHandLocalPos;
+        varying vec3 vHandLocalNorm;
+        varying vec3 vViewAxisX;
+        varying vec3 vViewAxisY;
+        varying vec3 vViewAxisZ;
+        varying vec3 vSkinViewNormal;
+        varying vec3 vSkinViewDir;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vSkinData = aSkinData;
+        vVeinProx = aVeinProx;
+        vHandLocalPos = position;
+        vHandLocalNorm = normalize(normal);`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vViewAxisX = normalize(normalMatrix * vec3(1.0, 0.0, 0.0));
+        vViewAxisY = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));
+        vViewAxisZ = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
+        vSkinViewDir = normalize(-mvPosition.xyz);
+        vSkinViewNormal = normalize(normalMatrix * objectNormal);`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform sampler2D uDermalAlbedo;
+        uniform sampler2D uDermalNormal;
+        uniform sampler2D uDermalRough;
+        uniform vec3 uSkinSubsurface;
+        varying vec4 vSkinData;
+        varying vec4 vVeinProx;
+        varying vec3 vHandLocalPos;
+        varying vec3 vHandLocalNorm;
+        varying vec3 vViewAxisX;
+        varying vec3 vViewAxisY;
+        varying vec3 vViewAxisZ;
+        varying vec3 vSkinViewNormal;
+        varying vec3 vSkinViewDir;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        vec3 triW = pow(abs(normalize(vHandLocalNorm)), vec3(4.0));
+        triW /= max(dot(triW, vec3(1.0)), 0.0001);
+        vec3 triPos = vHandLocalPos * 2.65;
+        vec3 dermAlbedo =
+          texture2D(uDermalAlbedo, triPos.zy).rgb * triW.x +
+          texture2D(uDermalAlbedo, triPos.xz).rgb * triW.y +
+          texture2D(uDermalAlbedo, triPos.xy).rgb * triW.z;
+
+        float skinLum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        dermAlbedo = mix(vec3(1.0), dermAlbedo, 0.88 + 0.12 * smoothstep(0.04, 0.65, skinLum));
+        diffuseColor.rgb *= dermAlbedo;
+
+        // Subtle subcutaneous dorsal branching veins (soft diffused venous tint)
+        float veinStrength = vVeinProx.x * (0.11 + 0.22 * smoothstep(0.04, 0.65, skinLum));
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.79, 0.88, 0.92), veinStrength);
+
+        // Soft warm hemoglobin blush over knuckles, cuticles & fingertips
+        vec3 blushTint = diffuseColor.rgb * vec3(1.07, 0.88, 0.85) + vec3(0.025, 0.006, 0.003) * skinLum;
+        diffuseColor.rgb = mix(diffuseColor.rgb, blushTint, clamp(vSkinData.z * 0.55, 0.0, 0.55));
+
+        // Delicate palmar skin tone softening on palm/finger underside
+        float palmUnder = smoothstep(-0.1, -0.75, vSkinData.y);
+        diffuseColor.rgb *= mix(vec3(1.0), vec3(1.08, 1.03, 1.01), palmUnder);
+
+        // Organic curved dorsal & palmar joint folds + authentic palmar/wrist creases
+        float fT = vSkinData.x;
+        float creaseAO = 0.0;
+        float creaseJitter = (dermAlbedo.r - 0.98) * 0.08;
+        float latSq = vVeinProx.w * vVeinProx.w;
+        float dorsalMask = smoothstep(-0.08, 0.32, vSkinData.y);
+        float palmarFingerMask = smoothstep(-0.10, -0.45, vSkinData.y);
+
+        if (fT > 0.0 && vVeinProx.y > 0.02) {
+          float archT = fT - 0.011 * (1.0 - latSq) + creaseJitter * 0.06;
+          float pipEnv = exp(-pow((archT - 0.39) / 0.032, 2.0)) * (1.0 - 0.45 * latSq);
+          float dipEnv = exp(-pow((archT - 0.68) / 0.024, 2.0)) * (1.0 - 0.45 * latSq);
+          float pipLines = (exp(-pow((archT - 0.376) / 0.0045, 2.0)) * 0.75 +
+                            exp(-pow((archT - 0.392) / 0.0050, 2.0)) +
+                            exp(-pow((archT - 0.408) / 0.0045, 2.0)) * 0.70) * dorsalMask;
+          float dipLines = (exp(-pow((archT - 0.672) / 0.0042, 2.0)) * 0.85 +
+                            exp(-pow((archT - 0.688) / 0.0045, 2.0)) * 0.90) * dorsalMask;
+          float palmarJointLines = (exp(-pow((fT - 0.055) / 0.007, 2.0)) * 0.85 +
+                                    exp(-pow((fT - 0.39) / 0.006, 2.0)) +
+                                    exp(-pow((fT - 0.68) / 0.0055, 2.0)) * 0.85) * palmarFingerMask;
+          creaseAO = (pipLines * 0.075 + dipLines * 0.062 + palmarJointLines * 0.095 + (pipEnv + dipEnv) * 0.018 * dorsalMask) * vVeinProx.y;
+        }
+
+        // Authentic palmar life line, head line, heart line & wrist flexion creases when rotated to palm
+        float palmLineMask = 0.0;
+        if (fT < 0.16) {
+          float pSide = smoothstep(-0.14, -0.56, vSkinData.y) * (1.0 - smoothstep(0.04, 0.16, fT));
+          if (pSide > 0.01) {
+            float px = vHandLocalPos.x;
+            float py = vHandLocalPos.y;
+            float palmSpan = smoothstep(-0.92, -0.70, py) * (1.0 - smoothstep(-0.02, 0.10, py));
+            // Life line curving around thumb thenar pad (+X)
+            float lifeTargetX = 0.26 - 0.22 * smoothstep(-0.14, -0.74, py) + creaseJitter * 0.12;
+            float lifeLine = exp(-pow((px - lifeTargetX) / 0.014, 2.0)) * smoothstep(-0.78, -0.60, py) * (1.0 - smoothstep(-0.20, -0.06, py));
+            // Head line crossing mid-palm
+            float headTargetY = -0.17 - 0.09 * smoothstep(-0.28, 0.22, px) + creaseJitter * 0.08;
+            float headLine = exp(-pow((py - headTargetY) / 0.013, 2.0)) * smoothstep(-0.34, -0.16, px) * (1.0 - smoothstep(0.14, 0.28, px));
+            // Heart line across upper palm
+            float heartTargetY = -0.04 - 0.08 * smoothstep(0.18, -0.34, px) + creaseJitter * 0.08;
+            float heartLine = exp(-pow((py - heartTargetY) / 0.012, 2.0)) * smoothstep(-0.38, -0.22, px) * (1.0 - smoothstep(0.06, 0.22, px));
+            // Wrist flexion creases
+            float wristCrease = exp(-pow((py + 0.89) / 0.012, 2.0)) + exp(-pow((py + 0.94) / 0.012, 2.0)) * 0.85;
+            palmLineMask = (clamp(lifeLine + headLine + heartLine, 0.0, 1.1) * palmSpan + wristCrease * 0.8) * pSide;
+            creaseAO += palmLineMask * 0.095;
+          }
+        }
+        diffuseColor.rgb *= (1.0 - clamp(creaseAO, 0.0, 0.18));`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        vec3 rTriW = pow(abs(normalize(vHandLocalNorm)), vec3(4.0));
+        rTriW /= max(dot(rTriW, vec3(1.0)), 0.0001);
+        vec3 rPos = vHandLocalPos * 2.65;
+        float dermRough =
+          texture2D(uDermalRough, rPos.zy).r * rTriW.x +
+          texture2D(uDermalRough, rPos.xz).r * rTriW.y +
+          texture2D(uDermalRough, rPos.xy).r * rTriW.z;
+        float zoneGloss = vSkinData.z * 0.025 + vVeinProx.z * 0.035 + vSkinData.w * 0.015;
+        roughnessFactor = clamp(dermRough - zoneGloss, 0.70, 0.93);`
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        vec3 nTriW = pow(abs(normalize(vHandLocalNorm)), vec3(4.0));
+        nTriW /= max(dot(nTriW, vec3(1.0)), 0.0001);
+        vec3 nPos = vHandLocalPos * 2.65;
+        vec3 tX = texture2D(uDermalNormal, nPos.zy).xyz * 2.0 - 1.0;
+        vec3 tY = texture2D(uDermalNormal, nPos.xz).xyz * 2.0 - 1.0;
+        vec3 tZ = texture2D(uDermalNormal, nPos.xy).xyz * 2.0 - 1.0;
+
+        vec3 microBumpLocal =
+          vec3(0.0, tX.y, tX.x) * nTriW.x +
+          vec3(tY.x, 0.0, tY.y) * nTriW.y +
+          vec3(tZ.x, tZ.y, 0.0) * nTriW.z;
+
+        float creaseDx = 0.0;
+        float creaseDy = 0.0;
+        if (vSkinData.x > 0.0 && vVeinProx.y > 0.02) {
+          float latSq2 = vVeinProx.w * vVeinProx.w;
+          float archT2 = vSkinData.x - 0.011 * (1.0 - latSq2);
+          float dMask2 = smoothstep(0.05, 0.40, vSkinData.y);
+          float pipSlope = ((archT2 - 0.376) / 0.0045) * exp(-pow((archT2 - 0.376) / 0.0045, 2.0)) * 0.20 +
+                           ((archT2 - 0.392) / 0.0050) * exp(-pow((archT2 - 0.392) / 0.0050, 2.0)) * 0.28 +
+                           ((archT2 - 0.408) / 0.0045) * exp(-pow((archT2 - 0.408) / 0.0045, 2.0)) * 0.18;
+          float dipSlope = ((archT2 - 0.672) / 0.0042) * exp(-pow((archT2 - 0.672) / 0.0042, 2.0)) * 0.20 +
+                           ((archT2 - 0.688) / 0.0045) * exp(-pow((archT2 - 0.688) / 0.0045, 2.0)) * 0.22;
+          creaseDy = (pipSlope + dipSlope) * (1.0 - 0.45 * latSq2) * dMask2;
+        }
+        if (vSkinData.x < 0.16) {
+          float pSide2 = smoothstep(-0.14, -0.56, vSkinData.y) * (1.0 - smoothstep(0.04, 0.16, vSkinData.x));
+          if (pSide2 > 0.01) {
+            float px2 = vHandLocalPos.x;
+            float py2 = vHandLocalPos.y;
+            float pSpan2 = smoothstep(-0.92, -0.70, py2) * (1.0 - smoothstep(-0.02, 0.10, py2));
+            float lifeX2 = 0.26 - 0.22 * smoothstep(-0.14, -0.74, py2);
+            float headY2 = -0.17 - 0.09 * smoothstep(-0.28, 0.22, px2);
+            float heartY2 = -0.04 - 0.08 * smoothstep(0.18, -0.34, px2);
+            creaseDx += ((px2 - lifeX2) / 0.014) * exp(-pow((px2 - lifeX2) / 0.014, 2.0)) * smoothstep(-0.78, -0.60, py2) * (1.0 - smoothstep(-0.20, -0.06, py2)) * pSpan2 * 0.28 * pSide2;
+            creaseDy += (((py2 - headY2) / 0.013) * exp(-pow((py2 - headY2) / 0.013, 2.0)) * smoothstep(-0.34, -0.16, px2) * (1.0 - smoothstep(0.14, 0.28, px2)) * pSpan2 +
+                         ((py2 - heartY2) / 0.012) * exp(-pow((py2 - heartY2) / 0.012, 2.0)) * smoothstep(-0.38, -0.22, px2) * (1.0 - smoothstep(0.06, 0.22, px2)) * pSpan2 +
+                         (((py2 + 0.89) / 0.012) * exp(-pow((py2 + 0.89) / 0.012, 2.0)) + ((py2 + 0.94) / 0.012) * exp(-pow((py2 + 0.94) / 0.012, 2.0)) * 0.85) * 0.8) * 0.26 * pSide2;
+          }
+        }
+
+        vec3 totalBumpLocal = microBumpLocal * 0.95 + vec3(creaseDx, creaseDy, 0.0);
+        normal = normalize(normal + vViewAxisX * totalBumpLocal.x + vViewAxisY * totalBumpLocal.y + vViewAxisZ * totalBumpLocal.z);`
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        vec3 sN = normalize(vSkinViewNormal);
+        vec3 sV = normalize(vSkinViewDir);
+        float sNdotV = max(dot(sN, sV), 0.0);
+        float sRim = pow(1.0 - sNdotV, 2.2);
+        float directLum = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+        float terminator = smoothstep(0.0, 0.28, directLum) * (1.0 - smoothstep(0.28, 0.88, directLum));
+        vec3 scatterCol = uSkinSubsurface * (diffuseColor.rgb + vec3(0.065, 0.028, 0.018));
+        reflectedLight.directDiffuse += scatterCol * (0.20 * terminator + 0.14 * sRim);
+        reflectedLight.indirectDiffuse += uSkinSubsurface * diffuseColor.rgb * 0.11;`
+      );
+  };
 }
 
 function getConfigTextureKey(cfg: NailDesignConfig, skinTone: SkinToneId): string {
@@ -326,8 +529,8 @@ export function HandStage3D({
     let canvasWidth = container.clientWidth || 600;
     let canvasHeight = container.clientHeight || 500;
 
-    // Default Camera View: Back of hand (+Z), fingers pointing upward (+Y),
-    // angled ~20 degrees horizontally so sculptural depth and all 5 nails are clearly visible.
+    // Default Camera View: Straight-on dorsal Left Hand portrait matching the reference image,
+    // wrist resting cleanly along the bottom frame edge.
     const camera = new THREE.PerspectiveCamera(
       cinematicCloseup ? 32 : 38,
       canvasWidth / canvasHeight,
@@ -335,14 +538,14 @@ export function HandStage3D({
       38
     );
     const defaultCameraPos = cinematicCloseup
-      ? new THREE.Vector3(0.62, 1.02, 2.38)
-      : new THREE.Vector3(1.68, 0.36, 4.85);
+      ? new THREE.Vector3(-0.04, 0.82, 2.15)
+      : new THREE.Vector3(0.04, 0.05, 3.84);
     const defaultTarget = cinematicCloseup
-      ? new THREE.Vector3(-0.08, 0.92, 0.06)
-      : new THREE.Vector3(-0.04, 0.16, 0.0);
+      ? new THREE.Vector3(-0.06, 0.72, 0.02)
+      : new THREE.Vector3(0.02, 0.05, 0.0);
 
-    const macroCameraPos = new THREE.Vector3(0.54, 1.12, 2.24);
-    const macroTarget = new THREE.Vector3(-0.08, 0.96, 0.06);
+    const macroCameraPos = new THREE.Vector3(-0.04, 0.65, 2.28);
+    const macroTarget = new THREE.Vector3(-0.06, 0.60, 0.02);
 
     camera.position.copy(defaultCameraPos);
     camera.lookAt(defaultTarget);
@@ -357,6 +560,7 @@ export function HandStage3D({
     const _targetColorA = new THREE.Color();
     const _targetColorB = new THREE.Color();
     const _targetPos = new THREE.Vector3();
+    const _pickLocal = new THREE.Vector3();
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -364,7 +568,7 @@ export function HandStage3D({
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMappingExposure = 1.02;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.setSize(canvasWidth, canvasHeight);
     renderer.shadowMap.enabled = !isSoftwareGl;
@@ -380,7 +584,16 @@ export function HandStage3D({
     scene.environmentIntensity = initPreset.envIntensity;
     pmremGenerator.dispose();
 
-    // 4. Skin-Neutral Studio Key & Fill + Ambiance-Driven Rim, Reflections & Backdrop
+    // 4. Salon Studio Softbox + Skin-Neutral Key/Fill + Ambiance Rim
+    let studioSoftbox: THREE.RectAreaLight | null = null;
+    if (!isSoftwareGl) {
+      RectAreaLightUniformsLib.init();
+      studioSoftbox = new THREE.RectAreaLight('#FFFBF6', 0.68, 2.6, 2.0);
+      studioSoftbox.position.set(-1.5, 2.6, 2.5);
+      studioSoftbox.lookAt(-0.04, 0.25, 0.0);
+      scene.add(studioSoftbox);
+    }
+
     const hemiLight = new THREE.HemisphereLight('#F4EEE8', '#4A3E38', initPreset.hemiIntensity);
     scene.add(hemiLight);
 
@@ -408,7 +621,7 @@ export function HandStage3D({
 
     const interactiveSpot = new THREE.PointLight(
       initPreset.spotColor,
-      initPreset.spotIntensity,
+      initPreset.spotIntensity * 0.42,
       9.5,
       1.4
     );
@@ -423,7 +636,7 @@ export function HandStage3D({
     controls.enablePan = false;
     controls.enableRotate = !cinematicCloseup;
     controls.enableZoom = !cinematicCloseup;
-    controls.minDistance = 4.55;
+    controls.minDistance = 3.2;
     controls.maxDistance = 6.45;
     const maxAzimuthDelta = THREE.MathUtils.degToRad(35);
     const maxPolarDelta = THREE.MathUtils.degToRad(20);
@@ -459,7 +672,7 @@ export function HandStage3D({
       macroZoomRef.current = false;
       lastMacroState = false;
       setMacroZoom(false);
-      controls.minDistance = 4.55;
+      controls.minDistance = 3.2;
       controls.maxDistance = 6.45;
       controls.minAzimuthAngle = defaultSpherical.theta - maxAzimuthDelta;
       controls.maxAzimuthAngle = defaultSpherical.theta + maxAzimuthDelta;
@@ -470,115 +683,69 @@ export function HandStage3D({
       controls.update();
     };
 
-    // 6. Dark Honed Stone Plinth + Soft Ground Contact Shadow
+    // 6. Clean Studio Hand Group (no plinth disc distracting beneath the wrist)
     const studioGroup = new THREE.Group();
     scene.add(studioGroup);
 
-    const travertineTex = createTravertineTexture(maxAnisotropy);
-    const plinthGeo = new THREE.CylinderGeometry(1.38, 1.48, 0.22, 64);
-    const plinthMat = new THREE.MeshStandardMaterial({
-      map: travertineTex,
-      roughness: 0.75,
-      metalness: 0.03,
-    });
-    const plinthMesh = new THREE.Mesh(plinthGeo, plinthMat);
-    plinthMesh.position.set(0, -1.56, 0.0);
-    plinthMesh.receiveShadow = true;
-    studioGroup.add(plinthMesh);
-
-    const shadowCanvas = document.createElement('canvas');
-    shadowCanvas.width = 256;
-    shadowCanvas.height = 256;
-    const sCtx = shadowCanvas.getContext('2d')!;
-    const sGrad = sCtx.createRadialGradient(128, 128, 14, 128, 128, 124);
-    sGrad.addColorStop(0, 'rgba(10, 7, 6, 0.72)');
-    sGrad.addColorStop(0.5, 'rgba(10, 7, 6, 0.30)');
-    sGrad.addColorStop(1, 'rgba(10, 7, 6, 0)');
-    sCtx.fillStyle = sGrad;
-    sCtx.fillRect(0, 0, 256, 256);
-    const contactTex = new THREE.CanvasTexture(shadowCanvas);
-    const contactMat = new THREE.MeshBasicMaterial({
-      map: contactTex,
-      transparent: true,
-      depthWrite: false,
-    });
-    const contactDisc = new THREE.Mesh(new THREE.PlaneGeometry(2.15, 2.15), contactMat);
-    contactDisc.rotation.x = -Math.PI / 2;
-    contactDisc.position.set(0.04, -1.445, 0.0);
-    studioGroup.add(contactDisc);
-
-    const castShadowMat = new THREE.MeshBasicMaterial({
-      map: contactTex,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-    });
-    const castShadowDisc = new THREE.Mesh(new THREE.PlaneGeometry(2.55, 2.35), castShadowMat);
-    castShadowDisc.rotation.x = -Math.PI / 2;
-    castShadowDisc.position.set(0.22, -1.448, -0.10);
-    studioGroup.add(castShadowDisc);
-
-    // 7. Sculpted Upright Back-of-Hand Pivot (+Y up, +Z dorsal back facing camera)
+    // 7. Upright Dorsal Left Hand Pivot (+Y up, +Z dorsal back facing camera)
     const handPivot = new THREE.Group();
-    handPivot.position.set(0, 0.04, 0);
-    handPivot.rotation.set(-0.08, 0, 0);
+    handPivot.position.set(0, 0.02, 0);
+    handPivot.rotation.set(0.0, 0, 0);
     studioGroup.add(handPivot);
 
     const initSkinPreset =
       SKIN_TONE_OPTIONS.find((s) => s.id === skinToneRef.current) || SKIN_TONE_OPTIONS[1];
 
-    // Calibrated skin shading with undertone sheen & soft subsurface-like translucency
+    const dermalTex = createTriplanarDermalTextures(maxAnisotropy);
+    const bareNailBundle = createBareNailBundle(maxAnisotropy);
+
+    const skinShaderUniforms = {
+      uDermalAlbedo: { value: dermalTex.colorMap },
+      uDermalNormal: { value: dermalTex.normalMap },
+      uDermalRough: { value: dermalTex.roughnessMap },
+      uSkinSubsurface: {
+        value: new THREE.Color(initSkinPreset.sheenHex).lerp(new THREE.Color('#D9624E'), 0.36),
+      },
+    };
+
+    // Unified photorealistic dermal PBR material (dry matte-satin pores + skin grain + SSS, zero plastic shine)
     const skinMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color(initSkinPreset.skinHex),
-      roughness: 0.54,
+      roughness: 1.0,
       metalness: 0.0,
-      sheen: 0.5,
-      sheenRoughness: 0.62,
+      specularIntensity: 0.08,
+      ior: 1.32,
+      sheen: 0.18,
+      sheenRoughness: 0.94,
       sheenColor: new THREE.Color(initSkinPreset.sheenHex),
-      clearcoat: 0.05,
-      clearcoatRoughness: 0.58,
-      envMapIntensity: 0.08,
+      clearcoat: 0.0,
+      clearcoatRoughness: 1.0,
+      envMapIntensity: 0.04,
     });
+    applyPhotorealSkinShader(skinMat, skinShaderUniforms);
 
-    // Natural unpainted nail material for Before / After comparison
+    // Natural unpainted keratin nail material for Before / After comparison
     const bareNailMat = new THREE.MeshPhysicalMaterial({
       color: new THREE.Color('#E6C5BC').lerp(new THREE.Color(initSkinPreset.skinHex), 0.32),
-      roughness: 0.34,
+      map: bareNailBundle.colorMap,
+      normalMap: bareNailBundle.normalMap,
+      normalScale: new THREE.Vector2(0.26, 0.26),
+      roughness: 0.26,
       metalness: 0.0,
-      clearcoat: 0.28,
-      clearcoatRoughness: 0.25,
-      sheen: 0.2,
-      sheenRoughness: 0.45,
+      clearcoat: 0.46,
+      clearcoatRoughness: 0.18,
+      sheen: 0.16,
+      sheenRoughness: 0.38,
       sheenColor: new THREE.Color('#F7E2DB'),
-      envMapIntensity: 0.5,
+      envMapIntensity: 0.56,
     });
 
-    const palmGeo = createSculptedPalmGeometry();
-    const palmMesh = new THREE.Mesh(palmGeo, skinMat);
-    palmMesh.castShadow = true;
-    palmMesh.receiveShadow = true;
-    handPivot.add(palmMesh);
-
-    const thenarGeo = new THREE.SphereGeometry(0.28, 24, 18);
-    thenarGeo.scale(0.85, 1.35, 0.72);
-    const thenarMesh = new THREE.Mesh(thenarGeo, skinMat);
-    thenarMesh.position.set(-0.42, -0.58, 0.06);
-    thenarMesh.rotation.z = 0.42;
-    thenarMesh.castShadow = true;
-    thenarMesh.receiveShadow = true;
-    handPivot.add(thenarMesh);
-
-    const cuffGeo = new THREE.CylinderGeometry(0.39, 0.42, 0.22, 40);
-    const cuffMat = new THREE.MeshStandardMaterial({
-      color: '#463A36',
-      roughness: 0.88,
-      metalness: 0.02,
-      envMapIntensity: 0.25,
-    });
-    const cuffMesh = new THREE.Mesh(cuffGeo, cuffMat);
-    cuffMesh.position.set(0.02, -1.42, -0.02);
-    cuffMesh.castShadow = true;
-    handPivot.add(cuffMesh);
+    // Build seamless single-piece anatomical human hand sculpture
+    const handBuild = buildAnatomicalSDFHand();
+    const handMesh = new THREE.Mesh(handBuild.geometry, skinMat);
+    handMesh.castShadow = true;
+    handMesh.receiveShadow = true;
+    handPivot.add(handMesh);
 
     // Fallback dummy 1x1 texture for uPrevMap before first texture swap
     const dummyTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
@@ -586,8 +753,8 @@ export function HandStage3D({
     dummyTex.needsUpdate = true;
 
     // Shared 3D attachment geometries & materials
-    const crystalGeo = new THREE.OctahedronGeometry(0.022, 0);
-    const crystalBeadGeo = new THREE.SphereGeometry(0.0068, 12, 10);
+    const crystalGeo = new THREE.OctahedronGeometry(0.019, 0);
+    const crystalBeadGeo = new THREE.SphereGeometry(0.0058, 12, 10);
     const crystalMat = new THREE.MeshPhysicalMaterial({
       color: '#FFFFFF',
       roughness: 0.03,
@@ -606,9 +773,9 @@ export function HandStage3D({
       envMapIntensity: 1.5,
     });
 
-    const reliefDropGeo = new THREE.SphereGeometry(0.031, 22, 18);
+    const reliefDropGeo = new THREE.SphereGeometry(0.025, 22, 18);
     reliefDropGeo.scale(0.85, 1.48, 0.45);
-    const reliefWaveGeo = new THREE.TorusGeometry(0.048, 0.01, 14, 32, Math.PI * 0.95);
+    const reliefWaveGeo = new THREE.TorusGeometry(0.038, 0.0082, 14, 32, Math.PI * 0.95);
     const reliefMat = new THREE.MeshPhysicalMaterial({
       color: '#FAF6F0',
       roughness: 0.06,
@@ -621,95 +788,27 @@ export function HandStage3D({
       envMapIntensity: 1.35,
     });
 
-    // 8. Five Anatomically Proportioned Fingers with Larger Sculpted Nails
-    const fingerSpecs: Record<
-      FingerId,
-      {
-        pos: [number, number, number];
-        rot: [number, number, number];
-        len: number;
-        rx: number;
-        rz: number;
-        nailW: number;
-      }
-    > = {
-      thumb: {
-        pos: [-0.55, -0.48, 0.07],
-        rot: [0.06, 0.22, 0.56],
-        len: 0.88,
-        rx: 0.195,
-        rz: 0.175,
-        nailW: 0.258,
-      },
-      index: {
-        pos: [-0.41, 0.14, 0.02],
-        rot: [0.06, -0.05, 0.12],
-        len: 1.22,
-        rx: 0.162,
-        rz: 0.15,
-        nailW: 0.228,
-      },
-      middle: {
-        pos: [-0.11, 0.18, 0.03],
-        rot: [0.04, 0.0, 0.02],
-        len: 1.35,
-        rx: 0.168,
-        rz: 0.155,
-        nailW: 0.238,
-      },
-      ring: {
-        pos: [0.19, 0.14, 0.02],
-        rot: [0.06, 0.04, -0.07],
-        len: 1.24,
-        rx: 0.158,
-        rz: 0.146,
-        nailW: 0.222,
-      },
-      little: {
-        pos: [0.46, 0.03, -0.01],
-        rot: [0.09, 0.08, -0.17],
-        len: 0.96,
-        rx: 0.135,
-        rz: 0.126,
-        nailW: 0.186,
-      },
-    };
-
+    // 8. Five Anatomically Anchored Parametric Nails Seated Flushly on the Unified SDF Hand
     const rigs: Record<FingerId, FingerRig> = {} as Record<FingerId, FingerRig>;
-    const pickableMeshes: THREE.Object3D[] = [];
+    const pickableMeshes: THREE.Object3D[] = [handMesh];
     const bareOvalWeights = makeWeights('oval');
 
     for (const id of FINGER_IDS) {
-      const spec = fingerSpecs[id];
+      const distalFrame = handBuild.distalFrames[id];
       const initCfg = perNailRef.current[id];
 
       const group = new THREE.Group();
-      group.position.set(...spec.pos);
-      group.rotation.set(...spec.rot);
+      group.position.copy(distalFrame.virtualRoot);
+      group.quaternion.copy(distalFrame.quaternion);
       handPivot.add(group);
 
-      const fingerGeo = createCapsuleFingerGeometry(spec.len, spec.rx, spec.rz, 44);
-      const fingerMesh = new THREE.Mesh(fingerGeo, skinMat);
-      fingerMesh.castShadow = true;
-      fingerMesh.receiveShadow = true;
-      fingerMesh.userData.fingerId = id;
-      group.add(fingerMesh);
-      pickableMeshes.push(fingerMesh);
-
-      const anchor: FingerNailAnchor = {
-        fingerLen: spec.len,
-        rxBase: spec.rx,
-        rzBase: spec.rz,
-        nailWidth: spec.nailW,
-        startYNorm: 0.70,
-        endBedYNorm: 0.935,
-      };
+      const anchor: FingerNailAnchor = distalFrame.anchor;
 
       const initWeights = makeWeights(initCfg.shape);
       const initFreeEdge = LENGTH_FREE_EDGE[initCfg.length];
       const nailGeo = createParametricNailGeometry(initWeights, initFreeEdge, anchor);
 
-      const bareNailGeo = createParametricNailGeometry(bareOvalWeights, 0.095, anchor);
+      const bareNailGeo = createParametricNailGeometry(bareOvalWeights, 0.048, anchor);
       const bareNailMesh = new THREE.Mesh(bareNailGeo, bareNailMat);
       bareNailMesh.castShadow = true;
       bareNailMesh.receiveShadow = true;
@@ -881,7 +980,6 @@ export function HandStage3D({
       rigs[id] = {
         id,
         group,
-        fingerMesh,
         nailMesh,
         bareNailMesh,
         nailMaterial: nailMat,
@@ -922,7 +1020,16 @@ export function HandStage3D({
         lastHoverCheck = now;
         raycaster.setFromCamera(pointerNdc, camera);
         const hits = raycaster.intersectObjects(pickableMeshes, false);
-        renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : 'grab';
+        let canPick = false;
+        if (hits.length > 0) {
+          if (hits[0].object !== handMesh) {
+            canPick = true;
+          } else {
+            handPivot.worldToLocal(_pickLocal.copy(hits[0].point));
+            canPick = _pickLocal.y > -0.66;
+          }
+        }
+        renderer.domElement.style.cursor = canPick ? 'pointer' : 'grab';
       }
     };
 
@@ -947,7 +1054,13 @@ export function HandStage3D({
       raycaster.setFromCamera(pointerNdc, camera);
       const hits = raycaster.intersectObjects(pickableMeshes, false);
       if (hits.length > 0) {
-        const fingerId = hits[0].object.userData.fingerId as FingerId | undefined;
+        let fingerId = hits[0].object.userData.fingerId as FingerId | undefined;
+        if (!fingerId && hits[0].object === handMesh) {
+          handPivot.worldToLocal(_pickLocal.copy(hits[0].point));
+          if (_pickLocal.y > -0.66) {
+            fingerId = handBuild.pickFingerFromLocalPoint(_pickLocal);
+          }
+        }
         if (fingerId && onSelectFingerRef.current) {
           markInteracted();
           playCrystalClick();
@@ -1071,6 +1184,9 @@ export function HandStage3D({
       skinMat.color.lerp(_targetColorA, skinFactor);
       _targetColorB.set(activeSkin.sheenHex);
       skinMat.sheenColor.lerp(_targetColorB, skinFactor);
+      _targetColorB.lerp(_targetColorA.set('#D65240'), 0.30);
+      skinShaderUniforms.uSkinSubsurface.value.lerp(_targetColorB, skinFactor);
+      _targetColorA.set(activeSkin.skinHex);
       _targetColorB.set('#E6C5BC').lerp(_targetColorA, 0.32);
       bareNailMat.color.lerp(_targetColorB, skinFactor);
 
@@ -1119,7 +1235,7 @@ export function HandStage3D({
       interactiveSpot.color.lerp(_targetColorA, ambFactor);
       interactiveSpot.intensity = THREE.MathUtils.damp(
         interactiveSpot.intensity,
-        activePreset.spotIntensity,
+        activePreset.spotIntensity * 0.42,
         3.8,
         delta
       );
@@ -1136,12 +1252,12 @@ export function HandStage3D({
       if (cinematicCloseup) {
         // Gentle macro drift coupled to scrollProgress
         const sp = scrollProgressRef.current;
-        const targetRotY = -0.22 + sp * 0.44 + Math.sin(elapsed * 0.35) * 0.04;
-        const targetPosY = 0.04 + Math.sin(elapsed * 0.4) * 0.025;
+        const targetRotY = -0.12 + sp * 0.24 + Math.sin(elapsed * 0.35) * 0.03;
+        const targetPosY = 0.02 + Math.sin(elapsed * 0.4) * 0.02;
         studioGroup.rotation.y = THREE.MathUtils.damp(studioGroup.rotation.y, targetRotY, 4.0, delta);
         handPivot.position.y = THREE.MathUtils.damp(handPivot.position.y, targetPosY, 4.0, delta);
       } else if (!userInteracted) {
-        studioGroup.rotation.y = Math.sin(elapsed * 0.35) * 0.14;
+        studioGroup.rotation.y = Math.sin(elapsed * 0.35) * 0.035;
       } else {
         studioGroup.rotation.y = THREE.MathUtils.damp(studioGroup.rotation.y, 0, 4.5, delta);
       }
@@ -1295,7 +1411,7 @@ export function HandStage3D({
         const goalTarget = activeMacro ? macroTarget : defaultTarget;
         const goalSpherical = activeMacro ? macroSpherical : defaultSpherical;
 
-        controls.minDistance = activeMacro ? 1.85 : 4.55;
+        controls.minDistance = activeMacro ? 1.85 : 3.2;
         controls.maxDistance = activeMacro ? 3.4 : 6.45;
         controls.minAzimuthAngle = goalSpherical.theta - maxAzimuthDelta;
         controls.maxAzimuthAngle = goalSpherical.theta + maxAzimuthDelta;
@@ -1411,7 +1527,6 @@ export function HandStage3D({
 
       for (const id of FINGER_IDS) {
         const rig = rigs[id];
-        rig.fingerMesh.geometry.dispose();
         rig.nailMesh.geometry.dispose();
         rig.bareNailMesh.geometry.dispose();
         rig.nailMaterial.dispose();
@@ -1425,23 +1540,20 @@ export function HandStage3D({
         }
       }
 
-      palmGeo.dispose();
-      thenarGeo.dispose();
-      cuffGeo.dispose();
-      cuffMat.dispose();
+      handBuild.geometry.dispose();
       skinMat.dispose();
       bareNailMat.dispose();
-      plinthGeo.dispose();
-      plinthMat.dispose();
-      travertineTex.dispose();
+      dermalTex.colorMap.dispose();
+      dermalTex.normalMap.dispose();
+      dermalTex.roughnessMap.dispose();
+      bareNailBundle.colorMap.dispose();
+      bareNailBundle.normalMap.dispose();
+      if (studioSoftbox) {
+        studioSoftbox.dispose();
+      }
       backdropGeo.dispose();
       backdropMat.dispose();
       dummyTex.dispose();
-      contactDisc.geometry.dispose();
-      contactMat.dispose();
-      castShadowDisc.geometry.dispose();
-      castShadowMat.dispose();
-      contactTex.dispose();
       crystalGeo.dispose();
       crystalBeadGeo.dispose();
       crystalMat.dispose();

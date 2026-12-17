@@ -6,12 +6,12 @@ export const NAIL_V_SEGS = 44;
 
 export type ShapeWeights = Record<NailShape, number>;
 
-// Distinct free-edge extensions clearly clearing the soft fingertip dome
+// Calibrated free-edge extensions scaled proportionally to natural human fingertips
 export const LENGTH_FREE_EDGE: Record<NailLength, number> = {
-  short: 0.13,
-  medium: 0.22,
-  long: 0.34,
-  'extra-long': 0.48,
+  short: 0.048,
+  medium: 0.105,
+  long: 0.185,
+  'extra-long': 0.285,
 };
 
 function clamp01(x: number): number {
@@ -25,7 +25,8 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 /**
  * Evaluates anatomical finger cross-section radii (rx, rz) and centerline (zCenter)
- * at longitudinal parameter t in [0, 1], ending in a smooth closed capsule dome.
+ * at longitudinal parameter t in [0, 1], ending in a smooth closed fingertip dome.
+ * Shared identically by the unified SDF hand mesh and all parametric nail plates.
  */
 export function evalFingerRadii(
   t: number,
@@ -33,43 +34,65 @@ export function evalFingerRadii(
   rzBase: number
 ): { rx: number; rz: number; yNorm: number; zCenter: number } {
   const yNorm = clamp01(t);
-  const capStart = 0.82;
+  const capStart = 0.855;
 
-  // Subtle joint swells at PIP (t=0.38) and DIP (t=0.66)
-  const pipSwell = 1 + 0.055 * Math.exp(-Math.pow((yNorm - 0.38) / 0.085, 2));
-  const dipSwell = 1 + 0.036 * Math.exp(-Math.pow((yNorm - 0.66) / 0.075, 2));
+  // Smooth anatomical taper from MCP (t=0 -> 1.12x) through DIP (t=0.68 -> 0.95x)
+  // to fingertip capStart (t=0.855 -> 0.885x), with whisper-soft natural phalanx & joint fullness
+  const baseTaper = yNorm <= capStart ? 1.12 - 0.275 * yNorm : 1.12 - 0.275 * capStart;
+  const proxCushion = 0.018 * Math.exp(-Math.pow((yNorm - 0.15) / 0.11, 2));
+  const pipSubtle = 0.015 * Math.exp(-Math.pow((yNorm - 0.39) / 0.08, 2));
+  const dipSubtle = 0.010 * Math.exp(-Math.pow((yNorm - 0.68) / 0.07, 2));
+  const linearScale = baseTaper + proxCushion + pipSubtle + dipSubtle;
 
-  const shaftProgress = Math.min(1, yNorm / capStart);
-  const taper = 1 - 0.10 * Math.pow(shaftProgress, 1.1);
-  // Subtle natural finger arch with a gentle softer palmar drop at the fingertip
-  const tipSoftDrop = yNorm > capStart ? 0.014 * Math.pow((yNorm - capStart) / (1 - capStart), 1.6) : 0;
-  const zCenter = 0.024 * Math.sin(yNorm * Math.PI * 0.72) - tipSoftDrop;
+  const tipSoftDrop =
+    yNorm > capStart ? 0.008 * Math.pow((yNorm - capStart) / (1 - capStart), 1.55) : 0;
+  const zCenter = -0.004 * smoothstep(0.70, 0.92, yNorm) - tipSoftDrop;
 
   let dome = 1;
   if (yNorm > capStart) {
     const uCap = clamp01((yNorm - capStart) / (1 - capStart));
-    dome = Math.sqrt(Math.max(0, 1 - Math.pow(uCap, 2.35)));
+    dome = Math.sqrt(Math.max(0, 1 - uCap * uCap));
   }
 
-  const rx = rxBase * taper * pipSwell * dipSwell * dome;
-  const rz = rzBase * taper * pipSwell * dipSwell * dome;
+  const rx = rxBase * linearScale * dome;
+  const rz = rzBase * linearScale * dome;
 
   return { rx, rz, yNorm, zCenter };
 }
 
 /**
- * Evaluates half-width and tip contour for a nail shape at uNorm in [-1, 1],
- * v in [0, 1] (0 = cuticle base, vBedEnd = fingertip end, 1 = free-edge tip).
+ * Evaluates the exact dorsal Z surface of a distal phalanx at lateral ratio xRatio in [0, 1]
+ * and longitudinal parameter tFinger in [0, 1], shared 1-to-1 between the SDF fingertip skin
+ * and parametric nail geometry so nails sit flush with zero gaps or clipping.
  */
-const V_BED_END = 0.62;
+export function evalFingerDorsalProfile(
+  tFinger: number,
+  xRatio: number,
+  rxBase: number,
+  rzBase: number
+): { zDorsal: number; rx: number; rz: number; zCenter: number } {
+  const prof = evalFingerRadii(tFinger, rxBase, rzBase);
+  const radialEllipse = Math.sqrt(Math.max(0, 1 - xRatio * xRatio));
+
+  const dorsalFlatten = 1 - 0.015 * (1 - smoothstep(0.70, 0.80, tFinger));
+  const zDorsal = prof.zCenter + prof.rz * radialEllipse * dorsalFlatten;
+
+  return { zDorsal, rx: prof.rx, rz: prof.rz, zCenter: prof.zCenter };
+}
+
+/**
+ * Evaluates half-width and tip contour for a nail shape at uNorm in [-1, 1],
+ * v in [0, 1] (0 = cuticle base, V_BED_END = fingertip end, 1 = free-edge tip).
+ */
+const V_BED_END = 0.72;
 
 function evalShapeProfile(
   shape: NailShape,
   v: number,
   uAbs: number
 ): { widthRatio: number; yScale: number } {
-  // Subtle natural cuticle base roundness
-  const cuticleCurve = 1 - 0.12 * Math.pow(1 - smoothstep(0, 0.22, v), 1.6);
+  // Natural U-shaped cuticle taper so the proximal nail plate tucks smoothly inside lateral folds
+  const cuticleCurve = 1 - 0.195 * Math.pow(1 - smoothstep(0, 0.28, v), 1.65);
 
   if (v <= V_BED_END) {
     return { widthRatio: cuticleCurve, yScale: 1 };
@@ -79,31 +102,26 @@ function evalShapeProfile(
 
   switch (shape) {
     case 'almond': {
-      // Distinctly tapered sidewalls narrowing into a soft rounded almond apex
       const widthRatio = cuticleCurve * (1 - 0.66 * Math.pow(t, 1.05));
       const tipRound = 1 - 0.22 * Math.pow(uAbs, 2) * smoothstep(0.32, 1, t);
       return { widthRatio: Math.max(0.15, widthRatio), yScale: tipRound };
     }
     case 'oval': {
-      // Full rounded sidewalls with a generous symmetrical oval arc
       const widthRatio = cuticleCurve * (1 - 0.30 * Math.pow(t, 1.65));
       const tipRound = 1 - 0.34 * Math.pow(uAbs, 2) * smoothstep(0.25, 1, t);
       return { widthRatio: Math.max(0.36, widthRatio), yScale: tipRound };
     }
     case 'square': {
-      // Parallel straight sidewalls ending in a crisp flat edge
       const widthRatio = cuticleCurve * (1 - 0.01 * t);
       const flatEdge = 1 - 0.008 * Math.pow(uAbs, 7) * smoothstep(0.88, 1, t);
       return { widthRatio, yScale: flatEdge };
     }
     case 'coffin': {
-      // Straight diagonal taper ending in a clean flat ballerina tip
       const widthRatio = cuticleCurve * (1 - 0.50 * Math.pow(t, 0.98));
       const flatTip = 1 - 0.008 * Math.pow(uAbs, 7) * smoothstep(0.88, 1, t);
       return { widthRatio: Math.max(0.46, widthRatio), yScale: flatTip };
     }
     case 'stiletto': {
-      // Aggressive taper converging to a long sharp couture point
       const widthRatio = cuticleCurve * (1 - 0.92 * Math.pow(t, 0.88));
       const sharpApex = 1 + 0.18 * (1 - uAbs) * smoothstep(0.20, 1, t);
       return { widthRatio: Math.max(0.04, widthRatio), yScale: sharpApex };
@@ -122,13 +140,14 @@ export interface FingerNailAnchor {
   rxBase: number;
   rzBase: number;
   nailWidth: number;
-  startYNorm: number; // ~0.70 (3-4mm past DIP joint)
-  endBedYNorm: number; // ~0.95 (near fingertip apex)
+  startYNorm: number; // ~0.745 (cleanly distal to DIP joint)
+  endBedYNorm: number; // ~0.946 (near fingertip apex)
+  freeEdgeScale?: number; // scales free edge proportionally on thumb/little
 }
 
 /**
  * Computes a point on the top dorsal surface of the parametric nail plate
- * in local finger coordinates, hugging the capsule fingertip surface seamlessly.
+ * in local finger coordinates, hugging the sculpted fingertip surface seamlessly.
  */
 export function evaluateNailSurfaceOnFinger(
   uNorm: number,
@@ -156,37 +175,40 @@ export function evaluateNailSurfaceOnFinger(
   const bedEndY = anchor.endBedYNorm * anchor.fingerLen;
   const bedLen = bedEndY - bedStartY;
 
-  // Smooth U-shaped cuticle curve at v = 0
-  const cuticleArc = (1 - smoothstep(0, 0.38, v)) * Math.pow(Math.abs(uNorm), 2.1) * 0.048;
+  // Natural U-shaped cuticle crescent at v = 0
+  const cuticleArc = (1 - smoothstep(0, 0.38, v)) * Math.pow(uAbs, 2.1) * 0.036;
 
+  const effectiveFreeEdge = freeEdgeLen * (anchor.freeEdgeScale ?? 1.0);
   let y: number;
   if (v <= V_BED_END) {
     const vBed = v / V_BED_END;
     y = bedStartY + vBed * bedLen + cuticleArc;
   } else {
     const vTip = (v - V_BED_END) / (1 - V_BED_END);
-    const tipPull = (1 - blendedYScale) * freeEdgeLen * 0.65;
-    y = bedEndY + vTip * freeEdgeLen - tipPull;
+    const tipPull = (1 - blendedYScale) * effectiveFreeEdge * 0.65;
+    y = bedEndY + vTip * effectiveFreeEdge - tipPull;
   }
 
-  // Exact finger dorsal curvature beneath this Y position
-  const tFinger = Math.min(0.935, y / anchor.fingerLen);
-  const fProf = evalFingerRadii(tFinger, anchor.rxBase, anchor.rzBase);
+  const tFinger = Math.min(0.95, y / anchor.fingerLen);
+  const baseProf = evalFingerRadii(tFinger, anchor.rxBase, anchor.rzBase);
 
   const x = uNorm * (anchor.nailWidth * 0.5) * blendedWidth;
 
-  // Compute exact dorsal Z of the finger at lateral x so nail hugs the fingertip with zero gap
-  const xRatio = Math.min(0.93, Math.abs(x) / Math.max(0.05, fProf.rx));
-  const fingerDorsalZ = fProf.zCenter + fProf.rz * Math.sqrt(1 - xRatio * xRatio);
+  // Exact finger dorsal curvature beneath lateral x so nail hugs the fingertip uniformly
+  const xRatio = Math.min(0.92, Math.abs(x) / Math.max(0.035, baseProf.rx));
+  const dorsal = evalFingerDorsalProfile(tFinger, xRatio, anchor.rxBase, anchor.rzBase);
 
-  // Keep the entire cuticle rim smoothly above the skin so its 36-segment U-edge renders cleanly
-  // without jagged polygon-to-polygon intersections, while the underside tucks cleanly beneath.
-  const cuticleBlend = smoothstep(0, 0.16, v);
+  // Flush cuticle tuck (v=0) and lateral fold tuck (|u|->1) so nail edges never float in 3/4 view
+  const proxTuck = smoothstep(0.0, 0.22, v);
+  const lateralTuck = 1 - Math.pow(uAbs, 2.2);
   const vTip = Math.max(0, (v - V_BED_END) / (1 - V_BED_END));
-  const cCurveLift = (1 - uNorm * uNorm) * 0.016 * smoothstep(0, 0.18, v);
-  const nailElevation = 0.005 + 0.014 * cuticleBlend + cCurveLift - 0.014 * vTip;
+  const cCurveLift = lateralTuck * 0.0058 * smoothstep(0.0, 0.24, v);
+  const apexArch = Math.sin(clamp01(v / 0.85) * Math.PI) * 0.0022 * lateralTuck;
+  const tipCurveDrop = 0.0115 * Math.pow(vTip, 1.35);
+  const nailElevation =
+    -0.0018 + 0.0024 * proxTuck + 0.0032 * lateralTuck * proxTuck + cCurveLift + apexArch - tipCurveDrop;
 
-  const z = fingerDorsalZ + nailElevation;
+  const z = dorsal.zDorsal + nailElevation;
 
   return { x, y, z };
 }
@@ -302,9 +324,9 @@ export function updateParametricNailGeometry(
 
   for (let iv = 0; iv <= NAIL_V_SEGS; iv++) {
     const v = iv / NAIL_V_SEGS;
-    // Clear sculptural plate thickness for crisp edge catchlights in macro view
-    const baseTaper = smoothstep(0, 0.14, v);
-    const thickness = 0.016 + 0.010 * baseTaper - 0.004 * smoothstep(V_BED_END, 1, v);
+    // Realistic thin natural nail plate tapering cleanly into the cuticle pocket
+    const baseTaper = smoothstep(0, 0.16, v);
+    const thickness = 0.0055 + 0.0045 * baseTaper - 0.0025 * smoothstep(V_BED_END, 1, v);
 
     for (let iu = 0; iu <= NAIL_U_SEGS; iu++) {
       const uNorm = (iu / NAIL_U_SEGS) * 2 - 1;
@@ -322,7 +344,7 @@ export function updateParametricNailGeometry(
       arr[topOffset + 2] = pt.z;
 
       const botOffset = (surfaceVertCount + iv * cols + iu) * 3;
-      const edgeTaper = 1 - 0.03 * Math.pow(Math.abs(uNorm), 2);
+      const edgeTaper = 1 - 0.025 * Math.pow(Math.abs(uNorm), 2);
       arr[botOffset] = pt.x * edgeTaper;
       arr[botOffset + 1] = pt.y;
       arr[botOffset + 2] = pt.z - thickness;
@@ -333,125 +355,4 @@ export function updateParametricNailGeometry(
   geometry.computeVertexNormals();
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
-}
-
-export interface LoftSlice {
-  x: number;
-  y: number;
-  z: number;
-  rx: number;
-  rz: number;
-  cuticleCushion?: number;
-  knuckleWave?: number;
-}
-
-/**
- * Builds a smooth closed organic capsule finger mesh using evalFingerRadii.
- */
-export function createCapsuleFingerGeometry(
-  length: number,
-  rxBase: number,
-  rzBase: number,
-  radialSegs = 44
-): THREE.BufferGeometry {
-  const slices: LoftSlice[] = [];
-
-  // Shaft slices 0..0.82 (26 slices for silky smooth cuticle transition)
-  const capStart = 0.82;
-  const shaftCount = 26;
-  for (let i = 0; i < shaftCount; i++) {
-    const t = (i / shaftCount) * capStart;
-    const p = evalFingerRadii(t, rxBase, rzBase);
-    // Thin soft cuticle fold ridge right behind nail base (t around 0.66..0.70)
-    const cushion = 0.0075 * Math.exp(-Math.pow((t - 0.675) / 0.032, 2));
-    slices.push({
-      x: 0,
-      y: p.yNorm * length,
-      z: p.zCenter,
-      rx: p.rx,
-      rz: p.rz,
-      cuticleCushion: cushion,
-    });
-  }
-
-  // Soft, plush hemispherical capsule dome 0.82..1.0 (16 arc-sampled slices)
-  const capCount = 16;
-  for (let i = 0; i <= capCount; i++) {
-    const alpha = (i / capCount) * (Math.PI * 0.5);
-    const t = capStart + (1 - capStart) * Math.sin(alpha);
-    const p = evalFingerRadii(t, rxBase, rzBase);
-    slices.push({
-      x: 0,
-      y: p.yNorm * length,
-      z: p.zCenter,
-      rx: Math.max(0.0005, p.rx),
-      rz: Math.max(0.0005, p.rz),
-    });
-  }
-
-  return createLoftedLimbGeometry(slices, radialSegs);
-}
-
-/**
- * Builds a smooth organic lofted limb/palm mesh from anatomical elliptical cross-sections.
- */
-export function createLoftedLimbGeometry(
-  slices: LoftSlice[],
-  radialSegs = 40
-): THREE.BufferGeometry {
-  const rows = slices.length;
-  const cols = radialSegs + 1;
-  const positions = new Float32Array(rows * cols * 3);
-  const uvs = new Float32Array(rows * cols * 2);
-  const indices: number[] = [];
-
-  for (let r = 0; r < rows; r++) {
-    const s = slices[r];
-    const v = r / (rows - 1);
-
-    for (let c = 0; c <= radialSegs; c++) {
-      const u = c / radialSegs;
-      const theta = u * Math.PI * 2;
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
-
-      let dz = sinT * s.rz;
-      if (s.cuticleCushion && sinT > 0.32 && Math.abs(cosT) < 0.78) {
-        const dorsalFactor = (sinT - 0.32) / 0.68;
-        const lateralEase = Math.cos((cosT / 0.78) * (Math.PI * 0.5));
-        dz += s.cuticleCushion * dorsalFactor * lateralEase;
-      }
-      if (s.knuckleWave && sinT > 0.15) {
-        const dorsalFactor = Math.pow((sinT - 0.15) / 0.85, 1.35);
-        const wave = 0.5 + 0.5 * Math.cos(cosT * Math.PI * 3.8);
-        dz += s.knuckleWave * dorsalFactor * (0.45 + 0.55 * wave);
-      }
-
-      const idx = r * cols + c;
-      positions[idx * 3] = s.x + cosT * s.rx;
-      positions[idx * 3 + 1] = s.y;
-      positions[idx * 3 + 2] = s.z + dz;
-
-      uvs[idx * 2] = u;
-      uvs[idx * 2 + 1] = v;
-    }
-  }
-
-  for (let r = 0; r < rows - 1; r++) {
-    for (let c = 0; c < radialSegs; c++) {
-      const a = r * cols + c;
-      const b = a + 1;
-      const cIdx = (r + 1) * cols + c;
-      const d = cIdx + 1;
-      indices.push(a, cIdx, d, a, d, b);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  geo.computeBoundingSphere();
-  return geo;
 }
